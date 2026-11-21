@@ -34,7 +34,7 @@ export function Field({
   className,
   children,
 }: {
-  label?: string;
+  label?: ReactNode;
   hint?: string;
   error?: string;
   htmlFor?: string;

@@ -5,57 +5,36 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, Loader2, RefreshCw } from 'lucide-react';
 import { bridge, hasBridge, type AppState, type AppStateBot } from '@/lib/bridge';
-import { Badge, Button } from '@/components/ui/button';
-import { EmptyState } from '@/components/ui/empty-state';
+import {
+  FailureState,
+  FeatureBadge,
+  HostMissing,
+  LoadingTiles,
+  Panel,
+  StatTile,
+  classifyFailure,
+} from '@/components/common';
+import { Button } from '@/components/ui/button';
 import { useToast } from '@/components/ui/toast';
-import { cn } from '@/lib/utils';
-
-function StatCard({
-  label,
-  value,
-  tone = 'default',
-}: {
-  label: string;
-  value: React.ReactNode;
-  tone?: 'default' | 'ok' | 'warn' | 'muted';
-}) {
-  const toneClass =
-    tone === 'ok'
-      ? 'text-emerald-600 dark:text-emerald-400'
-      : tone === 'warn'
-        ? 'text-amber-600 dark:text-amber-400'
-        : tone === 'muted'
-          ? 'text-muted-foreground'
-          : 'text-foreground';
-  return (
-    <div className="rounded-xl border border-border/60 bg-card p-4 shadow-xs">
-      <div className="text-[11.5px] font-medium tracking-wide text-muted-foreground">{label}</div>
-      <div className={cn('mt-2 text-[15px] font-semibold leading-snug', toneClass)}>{value}</div>
-    </div>
-  );
-}
-
-function FeatureBadge({ on }: { on: boolean }) {
-  return on ? (
-    <Badge tone="success">已启用</Badge>
-  ) : (
-    <Badge tone="muted">未启用</Badge>
-  );
-}
 
 export default function OverviewPage() {
   const toast = useToast();
   const [state, setState] = useState<AppState | null>(null);
   const [loading, setLoading] = useState(true);
+  const [failure, setFailure] = useState<ReturnType<typeof classifyFailure> | null>(null);
+  const [detail, setDetail] = useState<string>('');
   const [tab, setTab] = useState<string>('default');
 
   const load = useCallback(async () => {
     if (!hasBridge()) return;
     setLoading(true);
+    setFailure(null);
     try {
       const data = (await bridge.apiGet('state')) as AppState;
       setState(data);
     } catch (error) {
+      setFailure(classifyFailure(error));
+      setDetail((error as Error)?.message ?? '');
       toast.notify(`读取总览失败：${(error as Error).message}`, 'error');
     } finally {
       setLoading(false);
@@ -66,9 +45,7 @@ export default function OverviewPage() {
     void load();
   }, [load]);
 
-  if (!hasBridge()) {
-    return <EmptyState title="请从 AstrBot 插件页面打开" description="当前页面不在插件宿主环境内。" />;
-  }
+  if (!hasBridge()) return <HostMissing />;
 
   const bots = state?.bots ?? [];
   const isDefault = tab === 'default';
@@ -80,11 +57,7 @@ export default function OverviewPage() {
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          <Button
-            size="sm"
-            variant={isDefault ? 'primary' : 'ghost'}
-            onClick={() => setTab('default')}
-          >
+          <Button size="sm" variant={isDefault ? 'primary' : 'ghost'} onClick={() => setTab('default')}>
             默认
           </Button>
           {bots.map((item, index) => (
@@ -104,66 +77,54 @@ export default function OverviewPage() {
         </Button>
       </div>
 
-      {loading && !state ? (
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
-          {[0, 1, 2, 3].map((i) => (
-            <div key={i} className="rounded-xl border border-border/60 bg-card p-4">
-              <div className="sk-shimmer h-3 w-16 rounded" />
-              <div className="sk-shimmer mt-3 h-5 w-24 rounded" />
-            </div>
-          ))}
-        </div>
+      {failure ? (
+        <FailureState kind={failure} detail={detail} onRetry={() => void load()} />
+      ) : loading && !state ? (
+        <LoadingTiles count={8} />
       ) : (
         <>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
-            <StatCard
-              label="当前视图"
-              value={isDefault ? '默认配置（全局）' : bot?.name || '—'}
-            />
-            <StatCard
+            <StatTile label="当前视图" value={isDefault ? '默认配置（全局）' : bot?.name || '—'} />
+            <StatTile
               label="总开关"
               value={state?.enabled ? '已启用' : '已停用'}
               tone={state?.enabled ? 'ok' : 'muted'}
             />
-            <StatCard label="图片增强" value={<FeatureBadge on={!!features?.image} />} />
-            <StatCard label="音频理解" value={<FeatureBadge on={!!features?.audio} />} />
-            <StatCard label="视频理解" value={<FeatureBadge on={!!features?.video} />} />
-            <StatCard label="分析中提示" value={<FeatureBadge on={!!features?.notice} />} />
-            <StatCard
+            <StatTile label="图片增强" value={<FeatureBadge on={!!features?.image} />} />
+            <StatTile label="音频理解" value={<FeatureBadge on={!!features?.audio} />} />
+            <StatTile label="视频理解" value={<FeatureBadge on={!!features?.video} />} />
+            <StatTile label="分析中提示" value={<FeatureBadge on={!!features?.notice} />} />
+            <StatTile
               label="图片转述注入"
               value={state?.caption_patch_installed ? '已安装' : '未安装'}
               tone={state?.caption_patch_installed ? 'ok' : 'warn'}
             />
-            <StatCard
+            <StatTile
               label="图转文模型"
               value={state?.caption_provider || '（未配置）'}
               tone={state?.caption_provider ? 'default' : 'warn'}
             />
-            <StatCard
+            <StatTile
               label="语音转文本"
               value={state?.stt_configured ? '已配置' : '（未配置）'}
               tone={state?.stt_configured ? 'default' : 'warn'}
             />
-            <StatCard
+            <StatTile
               label="音频深度分析"
               value={state?.librosa ? 'librosa 可用' : '轻量模式'}
               tone={state?.librosa ? 'ok' : 'muted'}
             />
-            <StatCard
+            <StatTile
               label="进行中的解析"
               value={String(state?.pipeline?.active_tasks ?? 0)}
               tone="muted"
             />
-            <StatCard label="版本" value={state?.version || '—'} tone="muted" />
+            <StatTile label="版本" value={state?.version || '—'} tone="muted" />
           </div>
 
           {!isDefault && bot ? (
-            <div className="rounded-xl border border-border/60 bg-card p-4">
-              <div className="text-sm font-semibold text-foreground">覆写项</div>
-              <div className="mt-2 text-[12.5px] text-muted-foreground">
-                匹配目标：{bot.targets.length ? bot.targets.join('、') : '（未设置）'}
-              </div>
-              <div className="mt-3 flex flex-wrap gap-1.5">
+            <Panel title="覆写项" description={`匹配目标：${bot.targets.length ? bot.targets.join('、') : '（未设置）'}`}>
+              <div className="flex flex-wrap gap-1.5">
                 {Object.keys(bot.overrides).length ? (
                   Object.entries(bot.overrides).map(([key, value]) => (
                     <span
@@ -179,16 +140,19 @@ export default function OverviewPage() {
                   </span>
                 )}
               </div>
-            </div>
+            </Panel>
           ) : null}
 
-          <div className="rounded-xl border border-border/60 bg-card p-4">
-            <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <AlertTriangle className="size-4 text-muted-foreground" />
-              最近错误日志
-            </div>
+          <Panel
+            title={
+              <span className="flex items-center gap-2">
+                <AlertTriangle className="size-4 text-muted-foreground" />
+                最近错误日志
+              </span>
+            }
+          >
             {errors.length ? (
-              <ul className="mt-3 flex flex-col gap-1.5">
+              <ul className="flex flex-col gap-1.5">
                 {errors.map((item, index) => (
                   <li key={index} className="font-mono text-[11.5px] text-muted-foreground">
                     [{item.time}] {item.msg}
@@ -196,9 +160,9 @@ export default function OverviewPage() {
                 ))}
               </ul>
             ) : (
-              <div className="mt-2 text-[12.5px] text-muted-foreground">暂无</div>
+              <div className="text-[12.5px] text-muted-foreground">暂无</div>
             )}
-          </div>
+          </Panel>
         </>
       )}
     </div>

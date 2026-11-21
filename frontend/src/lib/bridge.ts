@@ -63,6 +63,19 @@ export interface ConfigPayload {
   config: Record<string, unknown>;
   secrets_set: Record<string, boolean>;
   bots: BotRule[];
+  /** 各项默认值（密钥类不下发），用于「恢复默认」与默认值提示。 */
+  defaults: Record<string, unknown>;
+  /** 数值项的合法区间 {key: [min, max]}，用于前端即时校验。 */
+  limits: Record<string, [number, number]>;
+  /** 配置内容指纹，保存时回传以检测并发冲突。 */
+  revision: string;
+}
+
+export interface SaveResult {
+  saved?: boolean;
+  conflict?: boolean;
+  revision?: string;
+  message?: string;
 }
 
 export interface ProviderOption {

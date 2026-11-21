@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -22,7 +23,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, StarTools
 
 from .core import caption_patch, env_manager, native_stt as native_stt_ctl
-from .core.config import DEFAULTS, PluginConfig, _to_bool, _to_int
+from .core.config import DEFAULTS, LIMITS, PluginConfig, _to_bool, _to_int
 from .core.logger import PluginLogger
 from .core.pipeline import MediaPipeline
 
@@ -415,15 +416,58 @@ class Main(Star):
         return result
 
     async def _api_config_get(self):
-        return json_response({"config": self._public_config(), "meta": _CONFIG_META,
-                              "bots": self._bots_overview(),
-                              "secrets_set": self._secrets_state()})
+        # defaults / limits 供前端做「默认值提示」与「字段校验」，
+        # revision 用于保存时的并发冲突检测。
+        return json_response({
+            "config": self._public_config(),
+            "meta": _CONFIG_META,
+            "bots": self._bots_overview(),
+            "secrets_set": self._secrets_state(),
+            "defaults": self._public_defaults(),
+            "limits": {k: list(v) for k, v in LIMITS.items()},
+            "revision": self._config_revision(),
+        })
+
+    def _public_defaults(self) -> dict:
+        """可下发给前端的默认值（密钥类不下发，避免误当成真实值）。"""
+        out = {}
+        for item in _CONFIG_META:
+            key = item["key"]
+            if item["type"] == "secret":
+                continue
+            out[key] = DEFAULTS.get(key)
+        return out
+
+    def _config_revision(self) -> str:
+        """配置内容指纹，用于发现「别人先改了」。
+
+        AstrBotConfig 不暴露配置文件路径，因此对清洗后的配置值做哈希；
+        任何一次成功保存都会改变它。
+        """
+        try:
+            payload = json.dumps(self.config, ensure_ascii=False, sort_keys=True,
+                                 default=str)
+            return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+        except Exception:
+            return ""
 
     async def _api_config_save(self):
         payload = await request.json(default={})
         patch = payload.get("patch") if isinstance(payload, dict) else None
         if not isinstance(patch, dict) or not patch:
             return error_response("patch 无效", status_code=400)
+        # 并发冲突：前端提交它读取时的 revision；若配置已被别人改过则拒绝，
+        # 避免两个页面同时保存时互相覆盖（前端会提示用户重新读取）。
+        expected = payload.get("revision") if isinstance(payload, dict) else None
+        if isinstance(expected, str) and expected:
+            current = self._config_revision()
+            if current and current != expected:
+                return json_response({
+                    "saved": False,
+                    "conflict": True,
+                    "revision": current,
+                    "message": "配置已被其他页面或插件修改，请重新读取后再保存",
+                })
         cleaned: dict = {}
         for key, value in patch.items():
             if key not in _TYPE_BY_KEY:

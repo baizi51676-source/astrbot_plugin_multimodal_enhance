@@ -33,6 +33,9 @@ jobs:
       - name: 离线自测
         run: python tests/stub_test.py
 
+      - name: 前后端接口契约
+        run: python tests/contract_test.py
+
       - name: Ruff
         run: ruff check .
 

@@ -6,9 +6,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Ban, Loader2, RefreshCw, Trash2, Wrench } from 'lucide-react';
 import { bridge, hasBridge, type EnvState, type InstallState } from '@/lib/bridge';
 import { Badge, Button } from '@/components/ui/button';
-import { EmptyState } from '@/components/ui/empty-state';
+import { FailureState, HostMissing, Panel, classifyFailure } from '@/components/common';
 import { useToast } from '@/components/ui/toast';
-import { cn } from '@/lib/utils';
 
 function EnvRow({ name, ok, detail }: { name: string; ok: boolean; detail?: string }) {
   return (
@@ -29,6 +28,8 @@ export default function EnvPage() {
   const [env, setEnv] = useState<EnvState | null>(null);
   const [install, setInstall] = useState<InstallState | null>(null);
   const [loading, setLoading] = useState(true);
+  const [failure, setFailure] = useState<ReturnType<typeof classifyFailure> | null>(null);
+  const [failureDetail, setFailureDetail] = useState('');
   const [cancelling, setCancelling] = useState(false);
   const timerRef = useRef<number | null>(null);
 
@@ -42,12 +43,15 @@ export default function EnvPage() {
   const load = useCallback(async () => {
     if (!hasBridge()) return;
     setLoading(true);
+    setFailure(null);
     try {
       const data = (await bridge.apiGet('env/check')) as EnvState;
       setEnv(data);
       setInstall(data.install ?? null);
       if (data.install?.running) startPolling();
     } catch (error) {
+      setFailure(classifyFailure(error));
+      setFailureDetail((error as Error)?.message ?? '');
       toast.notify(`环境检测失败：${(error as Error).message}`, 'error');
     } finally {
       setLoading(false);
@@ -129,8 +133,9 @@ export default function EnvPage() {
     }
   };
 
-  if (!hasBridge()) {
-    return <EmptyState title="请从 AstrBot 插件页面打开" description="当前页面不在插件宿主环境内。" />;
+  if (!hasBridge()) return <HostMissing />;
+  if (failure) {
+    return <FailureState kind={failure} detail={failureDetail} onRetry={() => void load()} />;
   }
 
   const modules = env?.modules ?? {};
@@ -171,12 +176,14 @@ export default function EnvPage() {
         />
       </div>
 
-      <div className="rounded-xl border border-border/60 bg-card p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+      <Panel
+        title={
+          <span className="flex items-center gap-2">
             <Wrench className="size-4 text-muted-foreground" />
             一键配置所有功能依赖
-          </div>
+          </span>
+        }
+        actions={
           <div className="flex items-center gap-1.5">
             <Button size="sm" variant="primary" onClick={() => void oneClick()}>
               一键配置
@@ -193,16 +200,17 @@ export default function EnvPage() {
               </Button>
             ) : null}
           </div>
-        </div>
-        <p className="mt-2 text-[11.5px] leading-relaxed text-muted-foreground">
+        }
+      >
+        <p className="text-[11.5px] leading-relaxed text-muted-foreground">
           统一配置：系统工具 ffmpeg / ffprobe（apt）＋ Python 依赖 numpy / librosa / scipy /
           soundfile（pip）＋ yt-dlp（pip）；不检测缺失情况，全部安装/升级。安装期间请勿关闭页面。
         </p>
 
         <pre
-          className={cn(
-            'mt-3 max-h-[40vh] min-h-[120px] overflow-auto rounded-lg border border-border/60 bg-[var(--log-bg,theme(colors.zinc.950))] p-3 font-mono text-[11.5px] leading-relaxed text-zinc-200',
-          )}
+          className={
+            'mt-3 max-h-[40vh] min-h-[120px] overflow-auto rounded-lg border border-border/60 bg-[var(--log-bg,theme(colors.zinc.950))] p-3 font-mono text-[11.5px] leading-relaxed text-zinc-200'
+          }
         >
           {!install || (!install.running && !install.started_at)
             ? '（暂无安装任务）'
@@ -214,7 +222,7 @@ export default function EnvPage() {
                 '',
               ].join('\n')}${install.output || ''}`}
         </pre>
-      </div>
+      </Panel>
     </div>
   );
 }

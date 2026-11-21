@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Download, Loader2, Radio, RefreshCw } from 'lucide-react';
 import { bridge, hasBridge, type LogEntry } from '@/lib/bridge';
 import { Button } from '@/components/ui/button';
-import { EmptyState } from '@/components/ui/empty-state';
+import { FailureState, HostMissing, classifyFailure } from '@/components/common';
 import { useToast } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
 
@@ -22,6 +22,8 @@ export default function LogsPage() {
   const toast = useToast();
   const [entries, setEntries] = useState<LogEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  const [failure, setFailure] = useState<ReturnType<typeof classifyFailure> | null>(null);
+  const [failureDetail, setFailureDetail] = useState('');
   const [streaming, setStreaming] = useState(false);
   const subIdRef = useRef<string | null>(null);
   const viewRef = useRef<HTMLPreElement | null>(null);
@@ -34,11 +36,14 @@ export default function LogsPage() {
   const load = useCallback(async () => {
     if (!hasBridge()) return;
     setLoading(true);
+    setFailure(null);
     try {
       const data = (await bridge.apiGet('logs', { n: 400 })) as { logs?: LogEntry[] };
       setEntries(data.logs ?? []);
       requestAnimationFrame(scrollToBottom);
     } catch (error) {
+      setFailure(classifyFailure(error));
+      setFailureDetail((error as Error)?.message ?? '');
       toast.notify(`读取日志失败：${(error as Error).message}`, 'error');
     } finally {
       setLoading(false);
@@ -114,8 +119,9 @@ export default function LogsPage() {
     };
   }, [load]);
 
-  if (!hasBridge()) {
-    return <EmptyState title="请从 AstrBot 插件页面打开" description="当前页面不在插件宿主环境内。" />;
+  if (!hasBridge()) return <HostMissing />;
+  if (failure) {
+    return <FailureState kind={failure} detail={failureDetail} onRetry={() => void load()} />;
   }
 
   return (
