@@ -19,6 +19,13 @@ export interface AppStateBot {
   overrides: Record<string, unknown>;
 }
 
+export interface CapabilityInfo {
+  name: string;
+  available: boolean;
+  reason: string;
+  hint: string;
+}
+
 export interface AppState {
   enabled: boolean;
   features: AppStateFeatures;
@@ -30,6 +37,10 @@ export interface AppState {
   pipeline: { active_tasks: number; pending_results: number };
   version: string;
   recent_errors: { time: string; msg: string }[];
+  /** 各能力是否可用及缺失原因；键为能力名。 */
+  capabilities?: Record<string, CapabilityInfo>;
+  /** 缺失但存在补救路径的能力（图转文 / STT / ffmpeg）。 */
+  capability_warnings?: { name: string; reason: string; hint: string }[];
 }
 
 export type FieldType =

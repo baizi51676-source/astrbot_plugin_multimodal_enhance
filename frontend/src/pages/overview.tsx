@@ -143,6 +143,27 @@ export default function OverviewPage() {
             </Panel>
           ) : null}
 
+          {state?.capability_warnings?.length ? (
+            <Panel
+              className="border-warning/40 bg-warning/8"
+              title={
+                <span className="flex items-center gap-2 text-warning">
+                  <AlertTriangle className="size-4" />
+                  有 {state.capability_warnings.length} 项能力缺失，相关功能会自动跳过
+                </span>
+              }
+            >
+              <ul className="flex flex-col gap-2">
+                {state.capability_warnings.map((item) => (
+                  <li key={item.name} className="text-[12px] leading-relaxed">
+                    <span className="font-medium text-foreground">{item.reason}</span>
+                    <span className="text-muted-foreground"> —— {item.hint}</span>
+                  </li>
+                ))}
+              </ul>
+            </Panel>
+          ) : null}
+
           <Panel
             title={
               <span className="flex items-center gap-2">
