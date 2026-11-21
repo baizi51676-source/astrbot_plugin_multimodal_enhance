@@ -13,6 +13,7 @@ import time
 import uuid
 from urllib.parse import quote
 
+from ..pathsafe import safe_basename
 from .downloader import download_url, http_get_final_url, http_get_json
 
 BILI_HEADERS = {
@@ -204,7 +205,10 @@ async def download_video(info: dict, dest_dir: str, max_bytes: int,
     if not url:
         return None
     os.makedirs(dest_dir, exist_ok=True)
-    dest = os.path.join(dest_dir, f"bili_{info.get('bvid') or uuid.uuid4().hex[:6]}.mp4")
+    # bvid 来自 API 响应，不可直接拼进路径
+    stem = safe_basename(f"bili_{info.get('bvid') or uuid.uuid4().hex[:6]}",
+                         fallback=f"bili_{uuid.uuid4().hex[:6]}")
+    dest = os.path.join(dest_dir, f"{stem}.mp4")
     ok, _msg = await download_url(
         url, dest, max_bytes, headers=BILI_HEADERS, timeout=timeout)
     return dest if ok else None

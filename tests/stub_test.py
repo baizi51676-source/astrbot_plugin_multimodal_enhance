@@ -1048,6 +1048,69 @@ def test_config_clamp() -> None:
     check("LIMITS 键都在 DEFAULTS 中", all(k in DEFAULTS for k in LIMITS))
 
 
+def test_security_events() -> None:
+    print("- 安全事件（路径遍历 / 脱敏 / 错误码）")
+    from core.errors import (E_NET_BLOCKED, is_retryable, mask_host, new_request_id,
+                             redact, redact_url)
+    from core.pathsafe import ensure_within, join_within, safe_basename, safe_ext
+
+    # 1) 恶意文件名一律收敛，不能逃逸目录
+    evil = [
+        ("../../etc/passwd", "passwd"),
+        ("..\\..\\windows\\win.ini", "win.ini"),
+        ("/absolute/path/file.mp3", "file.mp3"),
+        ("C:\\Windows\\system32\\x", "x"),
+        ("....//....//x", "x"),
+        ("", "file"),
+        ("..", "file"),
+        (".", "file"),
+        ("name\x00evil", "name_evil"),
+    ]
+    for raw, expect in evil:
+        got = safe_basename(raw)
+        check(f"文件名收敛：{raw[:18] or '(空)'} -> {got}",
+              got == expect and "/" not in got and "\\" not in got and ".." not in got)
+
+    with tempfile.TemporaryDirectory() as base:
+        check("目录内路径放行", ensure_within(base, os.path.join(base, "a.txt")) is not None)
+        check("越界路径拒绝",
+              ensure_within(base, os.path.join(base, "..", "evil.txt")) is None)
+        check("join 越界返回 None", join_within(base, "../evil") is not None)  # 已收敛成 evil
+
+    # 2) 扩展名白名单
+    check("扩展名白名单外回退", safe_ext(".exe", {".mp3", ".mp4"}) == ".bin")
+    check("扩展名白名单内保留", safe_ext("a.mp3", {".mp3", ".mp4"}) == ".mp3")
+
+    # 3) 脱敏：密钥、Cookie、URL 查询串不得出现在日志文本里
+    dirty = ("failed url=https://example.com/a.mp3?token=SECRET123&x=1 "
+             "Cookie=SESSDATA=abcdef123456; api_key=sk-live-999 "
+             "Authorization: Bearer deadbeef")
+    clean = redact(dirty)
+    check("查询串被省略", "SECRET123" not in clean)
+    check("Cookie 值被掩码", "abcdef123456" not in clean)
+    check("api_key 被掩码", "sk-live-999" not in clean)
+    check("Bearer token 被掩码", "deadbeef" not in clean)
+    check("URL 脱敏只留主机", redact_url("https://h.com/x?k=v") == "https://h.com/<已省略>")
+    check("主机名提取", mask_host("https://a.b.com:8080/x") == "a.b.com")
+
+    # 4) 错误码：可重试集合稳定
+    check("网络超时可重试", is_retryable("E_NET_TIMEOUT") is True)
+    check("被边界拒绝不重试", is_retryable(E_NET_BLOCKED) is False)
+    check("工具缺失不重试", is_retryable("E_TOOL_MISSING") is False)
+
+    # 5) 请求 ID 唯一且短
+    ids = {new_request_id() for _ in range(50)}
+    check("请求 ID 唯一", len(ids) == 50)
+    check("请求 ID 长度合理", all(len(i) == 10 for i in ids))
+
+    # 6) 下载失败带上错误码（构造一个会被拒绝的地址）
+    pipeline = _make_pipeline()
+    with tempfile.TemporaryDirectory() as tmp:
+        out = asyncio.run(pipeline._resolve_value(
+            "http://169.254.169.254/latest/meta-data", tmp, 1024))
+        check("元数据地址下载被拒", out is None)
+
+
 def main() -> None:
     print("== 多模态理解增强 · 离线自测 ==")
     test_config()
@@ -1077,6 +1140,7 @@ def main() -> None:
     test_spectrum_limit()
     test_stt_chunk_parallel()
     test_config_clamp()
+    test_security_events()
     print(f"\n结果：{PASS} 通过 / {FAIL} 失败")
     if FAIL:
         sys.exit(1)

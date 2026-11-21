@@ -14,6 +14,26 @@ from .media.ffmpeg_tools import find_tool, run_proc
 OPTIONAL_PACKAGES = ["librosa", "scipy", "soundfile"]
 BASE_PACKAGES = ["numpy"]
 ALL_PACKAGES = ["numpy", "librosa", "scipy", "soundfile"]
+
+# 兼容版本区间：numpy / scipy / soundfile / librosa 之间有 C 扩展 ABI 约束，
+# 直接 -U 到最新版在部分环境会出现「能 import 但调用即崩」。区间与
+# constraints.txt 保持一致，改动时请同步。
+PACKAGE_CONSTRAINTS = {
+    "numpy": "numpy>=1.24,<3",
+    "scipy": "scipy>=1.13,<2",
+    "soundfile": "soundfile>=0.12,<1",
+    "librosa": "librosa>=0.10,<1",
+}
+
+
+def constrained(names: list[str]) -> list[str]:
+    """把包名替换成带版本区间的写法；未登记的包原样返回。"""
+    out = []
+    for name in names:
+        base = name.split("[")[0].split("=")[0].split(">")[0].split("<")[0].strip()
+        out.append(PACKAGE_CONSTRAINTS.get(base, name))
+    return out
+
 ONE_CLICK_LABELS = [
     "系统工具：ffmpeg / ffprobe（apt）",
     "Python 依赖：numpy / librosa / scipy / soundfile（pip）",
@@ -109,7 +129,7 @@ async def _run_install(packages: list[str], index_url: str) -> None:
         "output": "安装中……",
         "ok": None,
     })
-    cmd = [sys.executable, "-m", "pip", "install", "-U", *packages,
+    cmd = [sys.executable, "-m", "pip", "install", "-U", *constrained(packages),
            "--disable-pip-version-check"]
     if index_url:
         cmd += ["-i", index_url]
@@ -148,7 +168,7 @@ async def _run_one_click(index_url: str) -> None:
         _install_state["output"] += "\n（未找到 apt-get，跳过系统工具安装）\n"
 
     pip_cmd = [sys.executable, "-m", "pip", "install", "-U",
-               "numpy", "librosa", "scipy", "soundfile",
+               *constrained(["numpy", "librosa", "scipy", "soundfile"]),
                "--disable-pip-version-check"]
     if index_url:
         pip_cmd += ["-i", index_url]

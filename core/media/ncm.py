@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 
+from ..pathsafe import safe_basename
 from .downloader import download_url, http_get_final_url, http_get_json, looks_audio
 
 NCM_HEADERS = {"Referer": "https://music.163.com/", "Origin": "https://music.163.com"}
@@ -92,7 +93,9 @@ async def download_song(song_id: str, dest_dir: str, cookie: str = "",
                         max_bytes: int = 50 * 1024 * 1024) -> str | None:
     """下载歌曲音频到 dest_dir，返回文件路径或 None。"""
     os.makedirs(dest_dir, exist_ok=True)
-    dest = os.path.join(dest_dir, f"ncm_{song_id}.mp3")
+    # song_id 来自链接正则 / API 响应，必须收敛成安全文件名再拼接
+    stem = safe_basename(f"ncm_{song_id}", fallback="ncm_unknown")
+    dest = os.path.join(dest_dir, f"{stem}.mp3")
     headers = {**NCM_HEADERS, "Cookie": cookie} if cookie else dict(NCM_HEADERS)
 
     ok, _ = await download_url(

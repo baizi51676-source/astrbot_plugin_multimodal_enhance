@@ -23,10 +23,12 @@ from urllib.request import url2pathname
 
 from . import capabilities, llm as llm_utils
 from .config import _to_bool, _to_int, _to_str
+from .errors import new_request_id, redact, redact_url
 from .media import audio_analyzer, bilibili, ncm, video_analyzer
 from .media.downloader import download_url, pick_video_meta, ytdlp_download, ytdlp_json
 from .media.ffmpeg_tools import decode_pcm, find_tool, probe_media, run_proc, summarize_probe
 from .media.netguard import is_safe_url, masked_host
+from .pathsafe import safe_basename
 
 try:
     from astrbot.api.event import MessageChain  # type: ignore
@@ -542,6 +544,9 @@ class MediaPipeline:
     async def _run(self, event, det: Detected, flags: dict, settings: dict,
                    workdir: str, key: str) -> None:
         self._active_dirs[key] = workdir
+        # 一次处理链路的请求 ID：只用于把同一轮的日志串起来，不含敏感信息
+        req_id = new_request_id()
+        started = time.monotonic()
         try:
             # 全局闸门：超过并发上限时在此排队（排队期间 workdir 已登记，不会被定时清理误删）
             async with self._gate():
@@ -552,20 +557,28 @@ class MediaPipeline:
             atts = list(getattr(det, "attachments", []) or [])
             if text or atts:
                 self._results[key] = {"text": text, "workdir": workdir,
-                                      "ts": time.time(), "attachments": atts}
+                                      "ts": time.time(), "attachments": atts,
+                                      "req_id": req_id}
                 if text:
                     try:
                         event._mme_analysis = text
                     except Exception:
                         pass
                 extra = f"，附件 {len(atts)} 个" if atts else ""
-                self.plugin.log.info(f"解析完成：{key}（{len(text)} 字{extra}）")
+                cost = time.monotonic() - started
+                self.plugin.log.info(
+                    f"解析完成：{key}（{len(text)} 字{extra}，耗时 {cost:.1f}s，"
+                    f"req={req_id}）")
             else:
-                self.plugin.log.info(f"解析完成但无可注入内容：{key}")
+                cost = time.monotonic() - started
+                self.plugin.log.info(
+                    f"解析完成但无可注入内容：{key}（耗时 {cost:.1f}s，req={req_id}）")
                 if not self.plugin.conf.bool("env_keep_temp", False):
                     shutil.rmtree(workdir, ignore_errors=True)
         except Exception as exc:
-            self.plugin.log.error(f"解析失败：{key}：{exc}")
+            cost = time.monotonic() - started
+            self.plugin.log.error(
+                f"解析失败：{key}（耗时 {cost:.1f}s，req={req_id}）：{redact(exc)}")
         finally:
             self._active_dirs.pop(key, None)
             self._prune()
@@ -656,8 +669,9 @@ class MediaPipeline:
                     return resolved
         self.plugin.log.warn(
             f"媒体落地失败：{type(comp).__name__} "
-            f"file={getattr(comp, 'file', '')!r} url={getattr(comp, 'url', '')!r} "
-            f"path={getattr(comp, 'path', '')!r}")
+            f"file={redact(getattr(comp, 'file', ''))!r} "
+            f"url={redact_url(getattr(comp, 'url', ''))!r} "
+            f"path={safe_basename(getattr(comp, 'path', '') or '')!r}")
         return None
 
     async def _resolve_value(self, value: str, workdir: str, max_bytes: int) -> str | None:

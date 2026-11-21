@@ -15,6 +15,8 @@ try:
 except Exception:  # pragma: no cover
     aiohttp = None  # type: ignore
 
+from ..errors import (E_NET_BLOCKED, E_NET_HTTP, E_NET_REDIRECT,
+                      E_NET_TOO_LARGE, E_TOOL_MISSING, redact)
 from .ffmpeg_tools import run_proc
 from .netguard import is_safe_url, is_safe_url_async, masked_host
 
@@ -138,10 +140,10 @@ async def download_url(url: str, dest: str, max_bytes: int,
     被 DNS rebinding 换到内网地址。
     """
     if aiohttp is None:
-        return False, "aiohttp 不可用"
+        return False, f"[{E_TOOL_MISSING}] aiohttp 不可用"
     ok, reason, addresses = await _guard_pinned(url)
     if not ok:
-        return False, f"地址被拒绝（{reason}）"
+        return False, f"[{E_NET_BLOCKED}] 地址被拒绝（{reason}）"
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
     target = url
     try:
@@ -156,19 +158,19 @@ async def download_url(url: str, dest: str, max_bytes: int,
                     if resp.status in (301, 302, 303, 307, 308):
                         location = resp.headers.get("Location")
                         if not location:
-                            return False, "重定向缺少 Location"
+                            return False, f"[{E_NET_REDIRECT}] 重定向缺少 Location"
                         next_url = urljoin(str(resp.url), location)
                         allowed, why, next_addresses = await _guard_pinned(next_url)
                         if not allowed:
-                            return False, f"重定向被拒绝（{masked_host(next_url)}：{why}）"
+                            return False, f"[{E_NET_REDIRECT}] 重定向被拒绝（{masked_host(next_url)}：{why}）"
                         target = next_url
                         addresses = next_addresses
                         continue
                     if resp.status >= 400:
-                        return False, f"HTTP {resp.status}"
+                        return False, f"[{E_NET_HTTP}] HTTP {resp.status}"
                     length = resp.content_length
                     if length and length > max_bytes:
-                        return False, f"超过大小上限（{length} > {max_bytes}）"
+                        return False, f"[{E_NET_TOO_LARGE}] 超过大小上限（{length} > {max_bytes}）"
                     written = 0
                     with open(dest, "wb") as fp:
                         async for chunk in resp.content.iter_chunked(256 * 1024):
@@ -179,10 +181,10 @@ async def download_url(url: str, dest: str, max_bytes: int,
                                     os.remove(dest)
                                 except OSError:
                                     pass
-                                return False, "超过大小上限，已中止"
+                                return False, f"[{E_NET_TOO_LARGE}] 超过大小上限，已中止"
                             fp.write(chunk)
                     return True, f"{written} bytes"
-        return False, "重定向次数过多"
+        return False, f"[{E_NET_REDIRECT}] 重定向次数过多"
     except asyncio.CancelledError:
         try:
             if os.path.exists(dest):
@@ -196,7 +198,7 @@ async def download_url(url: str, dest: str, max_bytes: int,
                 os.remove(dest)
         except OSError:
             pass
-        return False, f"下载失败：{exc}"
+        return False, f"[{E_NET_HTTP}] 下载失败：{redact(exc)}"
 
 
 def looks_audio(path: str) -> bool:

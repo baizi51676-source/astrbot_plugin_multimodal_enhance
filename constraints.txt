@@ -1,0 +1,16 @@
+# 可选依赖的兼容版本约束。
+#
+# 背景：librosa / soundfile / scipy / numpy 之间存在 C 扩展的二进制兼容要求，
+# 盲目装最新版在部分环境会出现「能 import 但调用即崩」或「so 文件 ABI 不匹配」。
+# 这里给出经过验证的区间，供「一键配置」与手工安装参考。
+#
+# 用法：pip install -c constraints.txt <包名>
+#
+# numpy 1.x / 2.x 的分界点：librosa>=0.10 与 soundfile>=0.12 已适配 numpy 2，
+# 但 scipy<1.13 仅支持 numpy 1.x。因此把 scipy 下限提到 1.13，使整条链在
+# numpy 2 下也成立；若环境只能停留在 numpy 1.x，请改用 scipy>=1.10,<1.13。
+
+numpy>=1.24,<3
+scipy>=1.13,<2
+soundfile>=0.12,<1
+librosa>=0.10,<1
