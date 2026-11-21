@@ -1116,6 +1116,110 @@ def test_security_events() -> None:
         check("元数据地址下载被拒", out is None)
 
 
+def test_providers_and_cache() -> None:
+    print("- Provider 能力探测与描述缓存")
+    from core import cache as cache_mod
+    from core import providers as prov
+
+    # 1) 缓存键必须包含四个要素：任一变化都要产生不同的键
+    base = dict(fingerprint="fp1", model="m1", prompt="问", config_ver="v1", kind="frame")
+    key = cache_mod.make_key(**base)
+    check("同输入同键", cache_mod.make_key(**base) == key)
+    check("换模型即不同键",
+          cache_mod.make_key(**{**base, "model": "m2"}) != key)
+    check("换提示词即不同键",
+          cache_mod.make_key(**{**base, "prompt": "问2"}) != key)
+    check("换配置版本即不同键",
+          cache_mod.make_key(**{**base, "config_ver": "v2"}) != key)
+    check("换内容即不同键",
+          cache_mod.make_key(**{**base, "fingerprint": "fp2"}) != key)
+
+    # 2) 缓存命中/失效
+    c = cache_mod.DescribeCache(ttl=60, max_entries=3)
+    c.put(key, "描述内容")
+    check("写入后可命中", c.get(key) == "描述内容")
+    check("不同键不命中", c.get(cache_mod.make_key(**{**base, "model": "x"})) is None)
+    c.put(key, "")
+    check("空描述不写入", c.get(key) == "描述内容")  # 原值仍在
+
+    # TTL 过期
+    c2 = cache_mod.DescribeCache(ttl=0)
+    c2.put(key, "v")
+    check("TTL 过期后失效", c2.get(key) is None)
+
+    # 容量淘汰：插入超过上限后仍然可用且不无界增长
+    c3 = cache_mod.DescribeCache(ttl=60, max_entries=4)
+    for i in range(20):
+        c3.put((i,), f"v{i}")
+    check("缓存条目受上限约束", c3.stats()["entries"] <= 4)
+
+    # 3) 配置版本：影响解析的键变化会改变版本号
+    v1 = cache_mod.config_version("0.1.15", {"video_frames": 6})
+    v2 = cache_mod.config_version("0.1.15", {"video_frames": 8})
+    v3 = cache_mod.config_version("0.1.16", {"video_frames": 6})
+    # 两份「相同」配置，只多一个与解析无关的键
+    v4 = cache_mod.config_version("0.1.15", {"video_frames": 6, "log_max_lines": 999})
+    check("改抽帧数即换配置版本", v1 != v2)
+    check("升级插件即换配置版本", v1 != v3)
+    check("无关配置不影响配置版本", v1 == v4)
+
+    # 4) 内容指纹：内容不同则指纹不同
+    with tempfile.TemporaryDirectory() as tmp:
+        a = os.path.join(tmp, "a.bin")
+        b = os.path.join(tmp, "b.bin")
+        for path, data in ((a, b"hello"), (b, b"world")):
+            with open(path, "wb") as fp:
+                fp.write(data)
+        check("内容不同指纹不同",
+              cache_mod.content_fingerprint(a) != cache_mod.content_fingerprint(b))
+        check("内容相同指纹相同",
+              cache_mod.content_fingerprint(a) == cache_mod.content_fingerprint(a))
+        check("不存在的文件返回空串",
+              cache_mod.content_fingerprint(os.path.join(tmp, "nope")) == "")
+
+    # 5) 能力快照：缺什么必须能说清
+    class P:
+        conf = type("C", (), {"str": lambda self, k: ""})()
+        context = type("X", (), {
+            "get_using_stt_provider_async": staticmethod(lambda: _none()),
+            "get_all_stt_providers": staticmethod(lambda: []),
+        })()
+
+        def caption_provider_id(self):
+            return ""
+
+    async def _none():
+        return None
+
+    caps = asyncio.run(prov.probe(P(), "umo", None, False))
+    check("未声明 modalities 时不直传", caps.audio_attach.available is False)
+    check("缺图转文模型被识别", caps.caption_model.available is False)
+    check("缺 STT 模型被识别", caps.stt_model.available is False)
+    check("缺失项都带原因", all(c.reason for c in caps.missing()))
+    check("缺失项都带补救建议",
+          all(c.hint for c in caps.missing() if c.name in ("caption_model", "stt_model")))
+    msg = prov.describe_missing(caps)
+    check("缺失摘要非空且可读", bool(msg) and "模型" in msg)
+
+    # 有 STT 时不应报缺失
+    class P2(P):
+        context = type("X", (), {
+            "get_using_stt_provider_async": staticmethod(lambda: _obj()),
+            "get_all_stt_providers": staticmethod(lambda: [1]),
+        })()
+
+        def caption_provider_id(self):
+            return "gpt-4o"
+
+    async def _obj():
+        return object()
+
+    caps2 = asyncio.run(prov.probe(P2(), "umo", ["text", "image", "audio"], False))
+    check("声明支持音频时直传可用", caps2.audio_attach.available is True)
+    check("有图转文模型时不报缺失", caps2.caption_model.available is True)
+    check("有 STT 时不报缺失", caps2.stt_model.available is True)
+
+
 def main() -> None:
     print("== 多模态理解增强 · 离线自测 ==")
     test_config()
@@ -1146,6 +1250,7 @@ def main() -> None:
     test_stt_chunk_parallel()
     test_config_clamp()
     test_security_events()
+    test_providers_and_cache()
     print(f"\n结果：{PASS} 通过 / {FAIL} 失败")
     if FAIL:
         sys.exit(1)

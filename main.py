@@ -40,7 +40,7 @@ except Exception:  # pragma: no cover - 旧版 AstrBot 无插件页面 API
     _WEB_AVAILABLE = False
 
 PLUGIN_NAME = "astrbot_plugin_multimodal_enhance"
-PLUGIN_VERSION = "0.1.14"
+PLUGIN_VERSION = "0.1.15"
 
 # 插件页面配置表（也用于保存时的类型校验）
 _CONFIG_META = [
@@ -150,6 +150,8 @@ class Main(Star):
             logger.debug(f"[{PLUGIN_NAME}] 初始化，版本 {PLUGIN_VERSION}")
         except Exception:
             pass
+        # 供缓存键使用：插件版本变化时，旧描述结果应整体失效
+        self.version = PLUGIN_VERSION
         self.log.configure(
             self.conf.bool("log_enabled", True),
             os.path.join(self.data_dir, "logs", "plugin.log"),
@@ -395,6 +397,22 @@ class Main(Star):
             "recent_errors": self.log.recent_errors(5),
             "bots": self._bots_overview(),
         }
+        # 能力快照：缺了什么、为什么缺、怎么补，供总览页直接展示
+        try:
+            from .core import providers as providers_mod
+            if not hasattr(self, "_caps_cache"):
+                self._caps_cache = providers_mod.CapabilityCache()
+            caps = await self._caps_cache.resolve(self, "", False)
+            state["capabilities"] = caps.as_dict()
+            state["capability_warnings"] = [
+                {"name": c.name, "reason": c.reason, "hint": c.hint}
+                for c in caps.missing()
+                if c.name in ("caption_model", "stt_model", "ffmpeg")
+            ]
+        except Exception as exc:
+            logger.debug(f"[{PLUGIN_NAME}] 能力探测失败：{exc}")
+            state["capabilities"] = {}
+            state["capability_warnings"] = []
         return json_response(state)
 
     def _bots_overview(self) -> list:

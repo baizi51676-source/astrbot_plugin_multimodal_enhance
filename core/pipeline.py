@@ -18,6 +18,7 @@ import uuid
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
+from . import cache as cache_mod
 from . import capabilities, llm as llm_utils
 from .config import _to_bool, _to_int, _to_str
 from .detect import (Detected, Detector, add_music_ref, comp_blob, comp_ext,
@@ -66,6 +67,8 @@ class MediaPipeline:
         self._active_dirs: dict[str, str] = {}
         self._janitor: asyncio.Task | None = None
         self._detector: Detector | None = None
+        # 视频帧描述缓存（键含内容指纹/模型/提示词/配置版本）
+        self._describe_cache = cache_mod.DescribeCache()
         # 全局解析并发闸门：超出上限的任务排队等待，不会同时起一堆 ffmpeg/STT
         self._sem: asyncio.Semaphore | None = None
         self._sem_size = 0
@@ -851,14 +854,30 @@ class MediaPipeline:
                 or self._caption_provider_id()
             concurrency = max(1, min(8, _sget_int(settings, "video_caption_concurrency", 3)))
             sem = asyncio.Semaphore(concurrency)
+            # 同一条视频被重复引用时复用描述结果；键含模型/提示词/配置版本
+            cfg_ver = cache_mod.config_version(
+                getattr(self.plugin, "version", "") or "", settings)
 
             async def _caption_one(fr: dict):
+                instruction = (f"这是视频中的一帧（约第{fr['time']}秒）。"
+                               "请用一两句简洁中文描述画面内容（人物/场景/动作/文字），不要额外解释。")
+                key = cache_mod.make_key(
+                    fingerprint=cache_mod.content_fingerprint(fr["path"]),
+                    model=caption_provider,
+                    prompt=instruction,
+                    config_ver=cfg_ver,
+                    kind="frame",
+                )
+                cached = self._describe_cache.get(key)
+                if cached is not None:
+                    self.plugin.log.debug(f"帧描述命中缓存（{os.path.basename(fr['path'])}）")
+                    return fr, cached
                 async with sem:
                     desc = await llm_utils.describe_image(
                         self.plugin.context, umo, fr["path"], caption_provider,
-                        instruction=(f"这是视频中的一帧（约第{fr['time']}秒）。"
-                                     "请用一两句简洁中文描述画面内容（人物/场景/动作/文字），不要额外解释。"),
+                        instruction=instruction,
                     )
+                self._describe_cache.put(key, desc)
                 return fr, desc
 
             results = await asyncio.gather(
