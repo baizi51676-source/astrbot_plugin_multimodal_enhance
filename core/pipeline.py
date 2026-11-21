@@ -11,18 +11,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import os
-import re
 import shutil
 import time
 import uuid
-from dataclasses import dataclass, field
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
 from . import capabilities, llm as llm_utils
 from .config import _to_bool, _to_int, _to_str
+from .detect import (Detected, Detector, add_music_ref, comp_blob, comp_ext,
+                     det_counts, event_bot, music_ref_from_blob, raw_segments)
 from .errors import new_request_id, redact, redact_url
 from .media import audio_analyzer, bilibili, ncm, video_analyzer
 from .media.downloader import download_url, pick_video_meta, ytdlp_download, ytdlp_json
@@ -35,19 +34,6 @@ try:
 except Exception:  # pragma: no cover
     MessageChain = None
 
-AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".flac", ".aac", ".ogg", ".amr", ".silk", ".opus"}
-VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".flv"}
-BILI_PATTERN = re.compile(
-    r"(?:https?://)?(?:www\.|m\.)?bilibili\.com/video/[A-Za-z0-9]+[^\s\"'<>）)]*"
-    r"|(?:https?://)?b23\.tv/[A-Za-z0-9]+"
-    r"|(?:https?://)?bili2233\.cn/[A-Za-z0-9]+"
-)
-DIRECT_MEDIA_PATTERN = re.compile(
-    r"https?://[^\s\"'<>）)]+?(?:\.(?:mp3|m4a|wav|flac|aac|ogg|opus|mp4|mov|mkv|webm|flv))"
-    r"(?:\?[^\s\"'<>）)]*)?",
-    re.IGNORECASE,
-)
-
 MAX_TOTAL_CHARS = 6000
 AUDIO_MAX_BYTES = 30 * 1024 * 1024
 # 定时清理周期与过期时长（秒）：周期远小于过期时长，避免误删正在使用的工作目录
@@ -57,8 +43,6 @@ RESULT_TTL = 3600
 STT_CHUNK_CONCURRENCY = 3
 # 抽帧并发度：单帧 ffmpeg 进程启动开销较大，2-3 路在 2 核机上收益最好
 FRAME_CONCURRENCY = 3
-
-_KNOWN_COMP_NAMES = {"plain", "at", "reply", "face", "poke", "image", "node", "nodes"}
 
 
 def _sget_bool(settings: dict, key: str, default: bool) -> bool:
@@ -73,36 +57,6 @@ def _sget_str(settings: dict, key: str, default: str = "") -> str:
     return _to_str(settings.get(key), default)
 
 
-@dataclass
-class Detected:
-    voices: list = field(default_factory=list)          # (comp, quoted)
-    audio_files: list = field(default_factory=list)     # (comp, quoted)
-    videos: list = field(default_factory=list)          # (comp, quoted)
-    reply_ids: list = field(default_factory=list)       # 无 chain 的引用消息 ID
-    reply_probe_ids: list = field(default_factory=list) # chain 无媒体的引用消息 ID（探测原生 STT 替换）
-    raw_voices: list = field(default_factory=list)      # {"seg": dict, "quoted": bool, "source": str}
-    music_refs: list = field(default_factory=list)      # (ref, quoted)
-    bili_urls: list = field(default_factory=list)       # (url, quoted)
-    direct_audio_urls: list = field(default_factory=list)
-    direct_video_urls: list = field(default_factory=list)
-    seen_gated: list = field(default_factory=list)      # 功能未启用而跳过的媒体
-    attachments: list = field(default_factory=list)     # [{"kind": "audio"/"image", "path": ...}]
-
-    @property
-    def empty(self) -> bool:
-        return not any([
-            self.voices, self.audio_files, self.videos, self.reply_ids,
-            self.raw_voices, self.music_refs, self.bili_urls,
-            self.direct_audio_urls, self.direct_video_urls,
-        ])
-
-    @property
-    def takes_time(self) -> bool:
-        return bool(self.videos or self.voices or self.audio_files
-                    or self.raw_voices or self.music_refs or self.bili_urls
-                    or self.direct_audio_urls or self.direct_video_urls)
-
-
 class MediaPipeline:
     def __init__(self, plugin):
         self.plugin = plugin
@@ -111,6 +65,7 @@ class MediaPipeline:
         # 正在解析的任务工作目录（key -> workdir），清理时跳过，避免删掉在用的附件
         self._active_dirs: dict[str, str] = {}
         self._janitor: asyncio.Task | None = None
+        self._detector: Detector | None = None
         # 全局解析并发闸门：超出上限的任务排队等待，不会同时起一堆 ffmpeg/STT
         self._sem: asyncio.Semaphore | None = None
         self._sem_size = 0
@@ -179,252 +134,43 @@ class MediaPipeline:
         except Exception:
             return ""
 
-    @staticmethod
-    def _comp_ext(comp) -> str:
-        for attr in ("name", "file", "url", "path"):
-            value = getattr(comp, attr, None)
-            if value:
-                text = str(value)
-                if attr == "file" and (text.startswith("base64://") or text.startswith("data:")):
-                    continue
-                if attr == "url":
-                    text = text.split("?")[0]
-                return os.path.splitext(text)[1].lower()
-        return ""
-
-    # ---------------- 检测 ----------------
+    # ---------------- 检测（转发到 core.detect） ----------------
+    #
+    # 检测逻辑已拆到 core.detect.Detector，这里保留同名方法转发，
+    # 使调用方与既有测试无需改动。
 
     def detect(self, event, flags: dict, settings: dict) -> Detected:
-        det = Detected()
-        audio_on = bool(flags.get("audio_enabled")) and _sget_bool(settings, "audio_file_enabled", True)
-        links_on = bool(flags.get("audio_enabled")) and _sget_bool(settings, "audio_links_enabled", True)
-        video_on = bool(flags.get("video_enabled"))
-        bili_on = video_on and _sget_bool(settings, "video_bili_enabled", True)
-
-        def classify(comp, quoted: bool) -> None:
-            name = type(comp).__name__.lower()
-            kind = ""
-            if "record" in name or "voice" in name:
-                kind = "voice"
-            elif "video" in name:
-                kind = "video"
-            else:
-                ext = self._comp_ext(comp)
-                if ext in AUDIO_EXTS:
-                    kind = "audio"
-                elif ext in VIDEO_EXTS:
-                    kind = "video"
-            suffix = "（引用）" if quoted else ""
-            if kind == "voice":
-                if audio_on:
-                    det.voices.append((comp, quoted))
-                else:
-                    det.seen_gated.append("语音" + suffix)
-            elif kind == "audio":
-                if audio_on:
-                    det.audio_files.append((comp, quoted))
-                else:
-                    det.seen_gated.append("音频" + suffix)
-            elif kind == "video":
-                if video_on:
-                    det.videos.append((comp, quoted))
-                else:
-                    det.seen_gated.append("视频" + suffix)
-
-        def scan_text(text: str, quoted: bool) -> None:
-            if not text:
-                return
-            if links_on:
-                self._add_music_ref(det, ncm.extract_song_ref(text), quoted)
-            if bili_on:
-                for match in BILI_PATTERN.findall(text):
-                    url = match if match.startswith("http") else f"https://{match}"
-                    if all(existing[0] != url for existing in det.bili_urls):
-                        det.bili_urls.append((url, quoted))
-            for url in DIRECT_MEDIA_PATTERN.findall(text):
-                if ncm.SONG_URL_PATTERN.search(url):
-                    continue
-                ext = os.path.splitext(url.split("?")[0])[1].lower()
-                if ext in AUDIO_EXTS:
-                    if audio_on and url not in det.direct_audio_urls:
-                        det.direct_audio_urls.append(url)
-                elif ext in VIDEO_EXTS:
-                    if video_on and url not in det.direct_video_urls:
-                        det.direct_video_urls.append(url)
-
-        try:
-            comps = list(getattr(event.message_obj, "message", []) or [])
-        except Exception:
-            comps = []
-
-        unknown: list[str] = []
-
-        def handle_comp(comp, quoted: bool) -> None:
-            """处理普通/未知组件：尝试提取链接与媒体（Json 卡片 / Music / Unknown 等）。"""
-            name = type(comp).__name__.lower()
-            if name in ("plain", "at", "face", "poke", "image", "node", "nodes", "reply"):
-                return
-            before = self._det_counts(det)
-            if name == "music":
-                m_type = str(getattr(comp, "_type", "") or "")
-                m_id = str(getattr(comp, "id", "") or "")
-                if links_on and m_type == "163" and m_id.isdigit():
-                    self._add_music_ref(det, ("id", m_id), quoted)
-            blob = self._comp_blob(comp)
-            if blob:
-                scan_text(blob, quoted)
-                if links_on:
-                    self._add_music_ref(det, self._music_ref_from_blob(blob), quoted)
-            classify(comp, quoted)
-            if self._det_counts(det) == before:
-                suffix = "（引用）" if quoted else ""
-                unknown.append(type(comp).__name__ + suffix)
-
-        for comp in comps:
-            name = type(comp).__name__.lower()
-            if name == "reply":
-                rid = str(getattr(comp, "id", "") or "")
-                chain = getattr(comp, "chain", None) or []
-                chain_voice = False
-                if chain:
-                    before_voices = len(det.voices)
-                    for sub in chain:
-                        handle_comp(sub, True)
-                    chain_voice = len(det.voices) > before_voices
-                elif rid:
-                    det.reply_ids.append(rid)
-                # 原生 STT 可能已把被引用语音替换成文本：记下 ID 待异步探测
-                if rid and chain and not chain_voice and audio_on:
-                    det.reply_probe_ids.append(rid)
-                quoted_text = str(getattr(comp, "message_str", "") or "")
-                quoted_text += "".join(
-                    str(getattr(sub, "text", "") or "")
-                    for sub in chain
-                    if type(sub).__name__ == "Plain"
-                )
-                scan_text(quoted_text, True)
-            elif name in _KNOWN_COMP_NAMES:
-                continue
-            else:
-                handle_comp(comp, False)
-
-        scan_text(str(getattr(event, "message_str", "") or ""), False)
-
-        # 原生 STT 也可能把本条消息的语音替换成文本：从原始消息兜底找语音
-        if audio_on and not det.voices:
-            for seg in self._raw_segments(event):
-                if not isinstance(seg, dict):
-                    continue
-                if str(seg.get("type", "")).lower() not in ("record", "voice"):
-                    continue
-                data = seg.get("data") or {}
-                if isinstance(data, dict) and (data.get("url") or data.get("file")):
-                    det.raw_voices.append(
-                        {"seg": data, "quoted": False, "source": "raw"})
-
-        # 诊断日志：有媒体但被关 / 有没提取出任何东西的组件
-        if det.empty and det.seen_gated:
-            self.plugin.log.info(f"检测到媒体但对应功能未启用：{'、'.join(sorted(set(det.seen_gated)))}")
-        elif det.empty and unknown:
-            self.plugin.log.info(f"消息含未处理组件：{sorted(set(unknown))}")
-        return det
+        if self._detector is None:
+            self._detector = Detector(self.plugin)
+        return self._detector.detect(event, flags, settings)
 
     @staticmethod
     def _det_counts(det: Detected) -> tuple:
-        return (
-            len(det.voices), len(det.audio_files), len(det.videos),
-            len(det.reply_ids), len(det.reply_probe_ids), len(det.raw_voices),
-            len(det.music_refs), len(det.bili_urls),
-            len(det.direct_audio_urls), len(det.direct_video_urls),
-        )
+        return det_counts(det)
 
     @staticmethod
     def _raw_segments(event) -> list:
-        """从原始消息对象中提取消息段列表（兼容 dict / Event / CQ 字符串）。"""
-        try:
-            raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
-        except Exception:
-            return []
-        if raw is None:
-            return []
-        segs = None
-        if isinstance(raw, dict):
-            segs = raw.get("message")
-        if segs is None:
-            segs = getattr(raw, "message", None)
-        if isinstance(segs, list):
-            return segs
-        cq = None
-        if isinstance(raw, dict):
-            cq = raw.get("raw_message")
-        if cq is None:
-            cq = getattr(raw, "raw_message", None)
-        if isinstance(cq, str) and "[cq:record" in cq.lower():
-            m = re.search(r"\[CQ:record,([^\]]+)\]", cq, re.IGNORECASE)
-            if m:
-                params = dict(re.findall(r"([A-Za-z_]+)=([^,\]]+)", m.group(1)))
-                return [{"type": "record", "data": params}]
-        return []
-
-    @staticmethod
-    def _event_bot(event):
-        """获取平台 Bot 客户端（用于 get_msg / get_record 调用）。"""
-        candidates = [getattr(event, "bot", None)]
-        try:
-            raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
-            candidates.append(getattr(raw, "bot", None))
-        except Exception:
-            pass
-        for bot in candidates:
-            if bot is not None and hasattr(bot, "call_action"):
-                return bot
-        return None
+        return raw_segments(event)
 
     @staticmethod
     def _add_music_ref(det: Detected, ref, quoted: bool) -> None:
-        if not ref:
-            return
-        if any(existing[0] == ref and existing[1] == quoted for existing in det.music_refs):
-            return
-        det.music_refs.append((ref, quoted))
+        add_music_ref(det, ref, quoted)
 
     @staticmethod
     def _comp_blob(comp) -> str:
-        """把组件里可读的文本/JSON 抽取为一段文本（供链接扫描）。"""
-        parts: list[str] = []
-        data = getattr(comp, "data", None)
-        if isinstance(data, dict):
-            try:
-                parts.append(json.dumps(data, ensure_ascii=False))
-            except Exception:
-                parts.append(str(data))
-        elif isinstance(data, str) and data:
-            parts.append(data)
-        for attr in ("_type", "title", "content", "url", "audio", "text", "value", "raw"):
-            value = getattr(comp, attr, None)
-            if isinstance(value, str) and value:
-                parts.append(f"{attr}={value}")
-            elif isinstance(value, dict):
-                try:
-                    parts.append(json.dumps(value, ensure_ascii=False))
-                except Exception:
-                    pass
-        comp_id = getattr(comp, "id", None)
-        if comp_id is not None and str(comp_id).isdigit():
-            parts.append(f"id={comp_id}")
-        return "\n".join(parts)[:6000]
+        return comp_blob(comp)
 
     @staticmethod
     def _music_ref_from_blob(blob: str):
-        ref = ncm.extract_song_ref(blob)
-        if ref:
-            return ref
-        m = re.search(r'"type"\s*:\s*"163"[^}]*?"id"\s*:\s*"?(\d+)', blob)
-        if not m:
-            m = re.search(r'"id"\s*:\s*"?(\d+)"?[^}]*?"type"\s*:\s*"163"', blob)
-        if m:
-            return ("id", m.group(1))
-        return None
+        return music_ref_from_blob(blob)
+
+    @staticmethod
+    def _comp_ext(comp) -> str:
+        return comp_ext(comp)
+
+    @staticmethod
+    def _event_bot(event):
+        return event_bot(event)
 
     async def _send_proactive(self, event, text: str) -> None:
         """主动发送消息（不触碰 event 的 _has_send_oper，避免主流程跳过 LLM 回复）。"""

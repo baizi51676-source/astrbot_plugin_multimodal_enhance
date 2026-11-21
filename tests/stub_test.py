@@ -665,20 +665,24 @@ def test_netguard() -> None:
     check("is_safe_url 是协程函数", inspect.iscoroutinefunction(is_safe_url))
     check("_resolve_host 是协程函数", inspect.iscoroutinefunction(netguard._resolve_host))
 
-    # 阻塞检测：DNS 缓慢时事件循环仍需能被其它任务推进
+    # 阻塞检测：DNS 解析期间，事件循环必须还能调度其它任务。
+    # 断言用「顺序」而不是「次数」，避免依赖真实计时（负载高时会假失败）：
+    # 只要 ticker 在 DNS 解析完成之前跑过，就说明循环没被阻塞。
+    order: list[str] = []
+
     async def slow_resolve(_host):
-        await asyncio.sleep(0.15)
+        order.append("dns_start")
+        for _ in range(3):
+            await asyncio.sleep(0)
+        order.append("dns_end")
         return ["93.184.216.34"]
 
     async def probe_non_blocking():
         netguard._resolve_host = slow_resolve
-        ticks = 0
 
         async def ticker():
-            nonlocal ticks
-            while True:
-                await asyncio.sleep(0.01)
-                ticks += 1
+            order.append("ticker_ran")
+            await asyncio.Future()  # 一直挂起，只执行一次标记
 
         task = asyncio.create_task(ticker())
         try:
@@ -689,13 +693,14 @@ def test_netguard() -> None:
                 await task
             except asyncio.CancelledError:
                 pass
-        return ticks
 
     try:
-        ticks = asyncio.run(probe_non_blocking())
+        asyncio.run(probe_non_blocking())
     finally:
         netguard._resolve_host = orig
-    check("DNS 解析期间事件循环未被阻塞", ticks >= 5)
+    check("DNS 解析期间事件循环未被阻塞",
+          "ticker_ran" in order
+          and order.index("ticker_ran") < order.index("dns_end"))
 
     # 本地路径白名单：目录外拒绝、目录内放行
     pipeline = _make_pipeline()
