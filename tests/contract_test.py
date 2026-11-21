@@ -157,11 +157,47 @@ def test_meta_types_are_known() -> None:
     check(f"配置项分组与标签完整（缺 {bad}）", not bad)
 
 
+def test_docs_match_code() -> None:
+    print("- 文档与代码一致")
+    from core.config import DEFAULTS
+
+    doc_path = os.path.join(ROOT, "docs", "CONFIG.md")
+    with open(doc_path, encoding="utf-8") as fp:
+        doc = fp.read()
+
+    # 1) 每个配置键都要在配置参考里出现，避免新增配置忘记写文档
+    missing = sorted(k for k in DEFAULTS if k != "bots" and f"`{k}`" not in doc)
+    check(f"配置参考覆盖全部配置项（缺 {missing}）", not missing)
+
+    # 2) 表格里的默认值必须与代码一致，避免文档失真
+    rows = re.findall(r"\|\s*`([a-z_]+)`\s*\|[^|]*\|\s*`([^`]*)`", doc)
+    check("配置参考表格可解析", len(rows) > 20)
+    bad = []
+    for key, shown in rows:
+        if key not in DEFAULTS:
+            bad.append(f"{key}(文档有代码无)")
+            continue
+        actual = DEFAULTS[key]
+        text = shown.strip()
+        if isinstance(actual, bool):
+            ok = text.lower() == str(actual).lower()
+        elif isinstance(actual, int):
+            ok = text == str(actual)
+        elif isinstance(actual, str):
+            ok = text == actual or (len(actual) > 30 and text.startswith("内置"))
+        else:
+            ok = True
+        if not ok:
+            bad.append(f"{key}(文档={text!r} 代码={actual!r})")
+    check(f"默认值与代码一致（不一致 {bad[:3]}）", not bad)
+
+
 def main() -> None:
     print("== 前后端接口契约测试 ==")
     test_state_contract()
     test_config_contract()
     test_meta_types_are_known()
+    test_docs_match_code()
     print(f"\n结果：{PASS} 通过 / {FAIL} 失败")
     if FAIL:
         sys.exit(1)
