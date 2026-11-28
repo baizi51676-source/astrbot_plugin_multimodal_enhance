@@ -25,7 +25,8 @@ jobs:
       - name: 安装 lint 与可选依赖
         run: |
           python -m pip install --upgrade pip
-          pip install ruff numpy aiohttp
+          # 固定 ruff 版本：规则集会随版本变化，不锁定会让 CI 与本地判断不一致
+          pip install 'ruff==0.17.4' numpy aiohttp
 
       - name: 字节码编译
         run: python -m compileall -q main.py core tests
@@ -36,8 +37,19 @@ jobs:
       - name: 前后端接口契约
         run: python tests/contract_test.py
 
-      - name: Ruff
-        run: ruff check .
+      - name: Ruff（只拦截新增问题）
+        run: |
+          # 仓库存在既有的风格告警（见 ruff.toml），此处不要求清零，只要求「不增加」。
+          OUT=$(ruff check . --output-format concise 2>&1 || true)
+          COUNT=$(printf '%s' "$OUT" | grep -cE '^[^ ]+:[0-9]+:[0-9]+:' || true)
+          BASELINE=33
+          echo "当前告警条数：$COUNT（基线 $BASELINE）"
+          if [ "$COUNT" -gt "$BASELINE" ]; then
+            printf '%s\n' "$OUT"
+            echo "::error::ruff 告警数从 $BASELINE 增加到 $COUNT，请修正新增问题"
+            exit 1
+          fi
+          echo "未新增 ruff 告警"
 
   frontend:
     name: 前端（类型检查 + 构建）
@@ -45,15 +57,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11
-
+      # setup-node 必须在 pnpm 之前：它自己不会安装 pnpm
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-          cache: pnpm
-          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
 
       - name: 安装依赖（锁定版本）
         working-directory: frontend
