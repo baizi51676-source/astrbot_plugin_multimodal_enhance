@@ -36,7 +36,7 @@ pnpm typecheck
 pnpm build      # 产物输出到 ../pages/console
 ```
 
-Node 20+。**改了前端必须重新 build 并提交产物**，CI 会检查产物与源码是否一致。
+Node 22+（pnpm 11 依赖 Node 22 的 `node:sqlite`；用 Node 20 会在 `pnpm install` 阶段报 `No such built-in module: node:sqlite`）。**改了前端必须重新 build 并提交产物**，CI 会检查产物与源码是否一致。
 
 ### 在真实 AstrBot 中调试
 

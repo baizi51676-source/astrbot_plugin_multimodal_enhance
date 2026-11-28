@@ -131,7 +131,7 @@ pnpm build      # 产物输出到 ../pages/console
 pnpm typecheck  # 类型检查
 ```
 
-要求 Node 20+。`vite.config.ts` 里的 `base: './'` 是必需的：页面在 AstrBot 的 iframe 子路径下访问，绝对路径会导致资源 404。
+要求 Node 22+（pnpm 11 需要 Node 22 的 `node:sqlite`）。`vite.config.ts` 里的 `base: './'` 是必需的：页面在 AstrBot 的 iframe 子路径下访问，绝对路径会导致资源 404。
 
 ## 更多文档
 
